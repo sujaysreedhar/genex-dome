@@ -121,3 +121,7 @@ try {
     $env:DENO_DIR = $previousDenoDir
     Pop-Location
 }
+
+# reg.exe returns 1 when the uninstalled key is absent. All checks have passed;
+# report success explicitly so GitHub Actions does not inherit that expected code.
+exit 0
