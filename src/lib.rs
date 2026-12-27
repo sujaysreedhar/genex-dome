@@ -8,6 +8,7 @@ pub mod mesh;
 pub mod optics;
 pub mod persistence;
 pub mod playback;
+pub mod prefs;
 pub mod projection;
 pub mod renderer;
 pub mod show;

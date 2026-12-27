@@ -206,130 +206,128 @@ pub fn render_cpu(
     } else {
         None
     };
-    for eye in 0..eyes {
-        for y in 0..eye_height {
-            for x in 0..eye_width {
-                let mut uv = [
-                    (x as f32 + 0.5) / eye_width as f32,
-                    (y as f32 + 0.5) / eye_height as f32,
-                ];
-                let mut intensity = 1.;
-                let mut backdrop_uv = None;
-                let aspect = eye_width as f32 / eye_height as f32;
-                let sample = if view.output == Output::Source || view.input == Projection::Prewarped
-                {
-                    Some(uv)
+    let aspect = eye_width as f32 / eye_height as f32;
+    let input_aspect = source_aspect(source, view.stereo_input);
+    let inverse_gamma = 1. / view.gamma;
+    // One output pixel: `None` leaves it black (outside the image circle, mesh or source).
+    let shade = |eye: u32, x: u32, y: u32| -> Option<[u8; 3]> {
+        let mut uv = [
+            (x as f32 + 0.5) / eye_width as f32,
+            (y as f32 + 0.5) / eye_height as f32,
+        ];
+        let mut intensity = 1.;
+        let mut backdrop_uv = None;
+        let sample = if view.output == Output::Source || view.input == Projection::Prewarped {
+            Some(uv)
+        } else {
+            if let Some(w) = &warp {
+                let node = w[(y * eye_width + x) as usize]?;
+                uv = [node[0], 1. - node[1]];
+                intensity = node[2];
+            } else if view.output == Output::Fisheye {
+                if aspect >= 1. {
+                    uv[0] = (uv[0] - 0.5) * aspect + 0.5;
                 } else {
-                    if let Some(w) = &warp {
-                        if let Some(node) = w[(y * eye_width + x) as usize] {
-                            uv = [node[0], 1. - node[1]];
-                            intensity = node[2];
-                        } else {
-                            continue;
-                        }
-                    } else if view.output == Output::Fisheye {
-                        if aspect >= 1. {
-                            uv[0] = (uv[0] - 0.5) * aspect + 0.5;
-                        } else {
-                            uv[1] = (uv[1] - 0.5) / aspect + 0.5;
-                        }
-                    }
-                    let dir = if view.output == Output::Mirror {
-                        let p = mesh.unwrap().projection;
-                        direction_from_uv(
-                            uv,
-                            p,
-                            if p == Projection::Fisheye {
-                                view.fisheye_fov
-                            } else {
-                                view.source_fov
-                            },
-                            source_aspect(source, view.stereo_input),
-                        )
-                    } else if view.output == Output::Perspective {
-                        let t = (view.perspective_fov.to_radians() * 0.5).tan();
-                        Some(normalize([
-                            (uv[0] * 2. - 1.) * t,
-                            (1. - uv[1] * 2.) * t / aspect,
-                            1.,
-                        ]))
-                    } else {
-                        fisheye_direction(uv, view.fisheye_fov)
-                    };
-                    dir.and_then(|d| {
-                        let rotated = rotate(
-                            apply_offset(d, view.offset),
-                            view.yaw,
-                            view.pitch,
-                            view.roll,
-                        );
-                        backdrop_uv = source_uv(rotated, Projection::Fisheye, 180., 1.);
-                        source_uv(
-                            rotated,
-                            view.input,
-                            view.source_fov,
-                            source_aspect(source, view.stereo_input),
-                        )
-                    })
-                };
-                let rgb = if let Some(mut uv) = sample {
-                    if view.flip_x {
-                        uv[0] = 1. - uv[0];
-                    }
-                    if view.flip_y {
-                        uv[1] = 1. - uv[1];
-                    }
-                    match view.stereo_input {
-                        Stereo::Mono => {}
-                        Stereo::SideBySide => uv[0] = (uv[0] + eye as f32) / 2.,
-                        Stereo::TopBottom => uv[1] = (uv[1] + eye as f32) / 2.,
-                    }
-                    Some(bilinear(
-                        source,
-                        uv,
-                        view.input == Projection::Equirectangular
-                            || view.input == Projection::Cylindrical,
-                    ))
-                } else {
-                    background
-                        .as_ref()
-                        .zip(backdrop_uv)
-                        .map(|(bg, uv)| bilinear(bg, uv, false))
-                };
-                if let Some(rgb) = rgb {
-                    let px = Rgba([
-                        (rgb[0] * intensity * view.brightness)
-                            .max(0.)
-                            .powf(1. / view.gamma)
-                            .clamp(0., 1.)
-                            .mul_add(255., 0.) as u8,
-                        (rgb[1] * intensity * view.brightness)
-                            .max(0.)
-                            .powf(1. / view.gamma)
-                            .clamp(0., 1.)
-                            .mul_add(255., 0.) as u8,
-                        (rgb[2] * intensity * view.brightness)
-                            .max(0.)
-                            .powf(1. / view.gamma)
-                            .clamp(0., 1.)
-                            .mul_add(255., 0.) as u8,
-                        255,
-                    ]);
-                    let xx = x + if view.stereo_output == Stereo::SideBySide {
-                        eye * eye_width
-                    } else {
-                        0
-                    };
-                    let yy = y + if view.stereo_output == Stereo::TopBottom {
-                        eye * eye_height
-                    } else {
-                        0
-                    };
-                    img.put_pixel(xx, yy, px);
+                    uv[1] = (uv[1] - 0.5) / aspect + 0.5;
                 }
             }
+            let dir = if view.output == Output::Mirror {
+                let p = mesh.unwrap().projection;
+                direction_from_uv(
+                    uv,
+                    p,
+                    if p == Projection::Fisheye {
+                        view.fisheye_fov
+                    } else {
+                        view.source_fov
+                    },
+                    input_aspect,
+                )
+            } else if view.output == Output::Perspective {
+                let t = (view.perspective_fov.to_radians() * 0.5).tan();
+                Some(normalize([
+                    (uv[0] * 2. - 1.) * t,
+                    (1. - uv[1] * 2.) * t / aspect,
+                    1.,
+                ]))
+            } else {
+                fisheye_direction(uv, view.fisheye_fov)
+            };
+            dir.and_then(|d| {
+                let rotated = rotate(
+                    apply_offset(d, view.offset),
+                    view.yaw,
+                    view.pitch,
+                    view.roll,
+                );
+                backdrop_uv = source_uv(rotated, Projection::Fisheye, 180., 1.);
+                source_uv(rotated, view.input, view.source_fov, input_aspect)
+            })
+        };
+        let rgb = if let Some(mut uv) = sample {
+            if view.flip_x {
+                uv[0] = 1. - uv[0];
+            }
+            if view.flip_y {
+                uv[1] = 1. - uv[1];
+            }
+            match view.stereo_input {
+                Stereo::Mono => {}
+                Stereo::SideBySide => uv[0] = (uv[0] + eye as f32) / 2.,
+                Stereo::TopBottom => uv[1] = (uv[1] + eye as f32) / 2.,
+            }
+            bilinear(
+                source,
+                uv,
+                view.input == Projection::Equirectangular || view.input == Projection::Cylindrical,
+            )
+        } else {
+            bilinear(background.as_ref()?, backdrop_uv?, false)
+        };
+        // Round to nearest, as the GPU does when it stores a colour.
+        Some(rgb.map(|channel| {
+            ((channel * intensity * view.brightness)
+                .max(0.)
+                .powf(inverse_gamma)
+                .clamp(0., 1.)
+                * 255.
+                + 0.5) as u8
+        }))
+    };
+    // Rows are independent, so split them across the available cores.
+    let stride = width as usize * 4;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(height as usize);
+    let band_rows = (height as usize).div_ceil(workers);
+    let shade = &shade;
+    std::thread::scope(|scope| {
+        for (band, rows) in img.chunks_mut(band_rows * stride).enumerate() {
+            scope.spawn(move || {
+                for (row, line) in rows.chunks_mut(stride).enumerate() {
+                    let out_y = (band * band_rows + row) as u32;
+                    let (eye_y, y) = match view.stereo_output {
+                        Stereo::TopBottom => (out_y / eye_height, out_y % eye_height),
+                        _ => (0, out_y),
+                    };
+                    for (out_x, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let out_x = out_x as u32;
+                        let (eye, x) = match view.stereo_output {
+                            Stereo::SideBySide => (out_x / eye_width, out_x % eye_width),
+                            _ => (eye_y, out_x),
+                        };
+                        // An odd output size leaves one spare row or column beyond both eyes.
+                        if eye >= eyes {
+                            continue;
+                        }
+                        if let Some(rgb) = shade(eye, x, y) {
+                            pixel[..3].copy_from_slice(&rgb);
+                        }
+                    }
+                }
+            });
         }
-    }
+    });
     Ok(img)
 }
 pub fn source_aspect(img: &RgbaImage, s: Stereo) -> f32 {

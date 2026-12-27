@@ -103,6 +103,33 @@ pub fn next_index(selected: usize, len: usize, looping: bool) -> Option<usize> {
         None
     }
 }
+/// Elapsed and total seconds of a cue that has a known end, for countdown displays.
+/// Movies count media time (and stop at a custom duration); stills count held time.
+pub fn cue_progress(
+    cue: &crate::state::CueSettings,
+    is_video: bool,
+    position: f64,
+    elapsed: f64,
+    slide_seconds: f32,
+    media_duration: f64,
+) -> Option<(f64, f64)> {
+    let (at, total) = if is_video {
+        let media = (media_duration > 0.).then_some(media_duration);
+        let total = match (cue.duration_seconds, media) {
+            (Some(limit), Some(media)) => limit.min(media),
+            (Some(limit), None) => limit,
+            (None, Some(media)) => media,
+            (None, None) => return None,
+        };
+        (position, total)
+    } else {
+        (
+            elapsed,
+            cue.duration_seconds.unwrap_or(slide_seconds as f64),
+        )
+    };
+    (total.is_finite() && total > 0.).then(|| (at.clamp(0., total), total))
+}
 pub fn duration_reached(
     cue: &crate::state::CueSettings,
     is_video: bool,

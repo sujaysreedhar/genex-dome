@@ -38,6 +38,12 @@ impl MeshHistory {
             self.editing = Some(current.clone());
         }
     }
+    /// As `begin_edit`, but the pre-edit mesh is only built when an edit actually starts.
+    pub fn begin_edit_with(&mut self, before: impl FnOnce() -> Option<WarpMesh>) {
+        if self.editing.is_none() {
+            self.editing = Some(before());
+        }
+    }
     pub fn end_edit(&mut self, current: &Option<WarpMesh>) {
         if let Some(before) = self.editing.take() {
             if &before != current {
@@ -58,6 +64,8 @@ impl MeshHistory {
         }
     }
     pub fn redo(&mut self, current: &mut Option<WarpMesh>) {
+        // An open edit snapshot would otherwise be committed after the redo and clear the stack.
+        self.editing = None;
         if let Some(next) = self.redo.pop() {
             self.undo.push(std::mem::replace(current, next));
         }

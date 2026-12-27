@@ -129,7 +129,12 @@ impl Optics {
         self.validate()?;
         let mut forward = normalize(sub(self.mirror_center, self.projector));
         forward = crate::projection::rotate(forward, self.projector_yaw, self.projector_pitch, 0.);
-        let right = normalize(cross(forward, [0., 1., 0.]));
+        // A projector aimed straight up or down has no horizontal reference in world Y.
+        let mut right = cross(forward, [0., 1., 0.]);
+        if dot(right, right) < 1e-12 {
+            right = cross(forward, [0., 0., 1.]);
+        }
+        let right = normalize(right);
         let up = normalize(cross(right, forward));
         let mut mesh = WarpMesh::identity(self.grid_width, self.grid_height, self.aspect);
         let mut hits = vec![None; mesh.nodes.len()];
@@ -190,8 +195,24 @@ impl Optics {
             sorted.sort_by(f32::total_cmp);
             if !sorted.is_empty() {
                 let reference = sorted[sorted.len() * 9 / 10].max(1e-8);
-                for (n, a) in mesh.nodes.iter_mut().zip(area) {
-                    if n.intensity >= 0. && a > 0. {
+                // A node on the upper or right edge of the lit region has no cell of its own;
+                // it takes its neighbour's value rather than staying at full brightness.
+                let width = self.grid_width;
+                for (k, n) in mesh.nodes.iter_mut().enumerate() {
+                    if n.intensity < 0. {
+                        continue;
+                    }
+                    let a = [
+                        Some(k),
+                        k.checked_sub(1),
+                        k.checked_sub(width),
+                        k.checked_sub(width + 1),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .map(|index| area[index])
+                    .find(|a| *a > 0.);
+                    if let Some(a) = a {
                         n.intensity = (a / reference).clamp(0.05, 1.);
                     }
                 }

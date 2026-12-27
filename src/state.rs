@@ -114,6 +114,8 @@ pub struct View {
     pub offset: [f32; 2],
     pub stereo_input: Stereo,
     pub stereo_output: Stereo,
+    /// Live state, not show data: a reopened session must never start silently dark.
+    #[serde(skip)]
     pub blackout: bool,
     pub background: Option<PathBuf>,
 }
@@ -141,6 +143,22 @@ impl Default for View {
     }
 }
 impl View {
+    /// Widest usable source field of view: both mappings divide by a tangent that
+    /// vanishes at the top of the stored range.
+    pub fn max_source_fov(input: Projection) -> f32 {
+        match input {
+            Projection::Perspective => 178.,
+            Projection::Cylindrical => 340.,
+            _ => 360.,
+        }
+    }
+    /// Bring a stored field of view inside what its projection can render.
+    pub fn normalize_source_fov(&mut self) {
+        if self.input == Projection::Perspective && self.source_fov >= 179. {
+            self.source_fov = 90.;
+        }
+        self.source_fov = self.source_fov.min(Self::max_source_fov(self.input));
+    }
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             [
@@ -279,6 +297,8 @@ pub struct Session {
     pub output_size: [f32; 2],
     pub text: String,
     pub built_in_source: Option<String>,
+    /// Seconds the Blackout control takes to fade the output; zero cuts.
+    pub blackout_fade: f32,
 }
 impl Default for Session {
     fn default() -> Self {
@@ -297,6 +317,7 @@ impl Default for Session {
             output_size: [1920., 1080.],
             text: "Welcome to the dome".into(),
             built_in_source: None,
+            blackout_fade: 0.,
         }
     }
 }
@@ -304,6 +325,7 @@ impl Session {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
         let mut s: Self = serde_json::from_str(&std::fs::read_to_string(path)?)?;
         s.validate()?;
+        s.view.normalize_source_fov();
         let base = path.parent().unwrap_or(std::path::Path::new("."));
         if let Some(p) = &mut s.view.background {
             if p.is_relative() {
@@ -337,6 +359,10 @@ impl Session {
                 && self.volume.is_finite()
                 && (0. ..=1.).contains(&self.volume),
             "Invalid playback settings"
+        );
+        anyhow::ensure!(
+            self.blackout_fade.is_finite() && (0. ..=10.).contains(&self.blackout_fade),
+            "Blackout fade must be 0–10 seconds"
         );
         anyhow::ensure!(
             self.output_position

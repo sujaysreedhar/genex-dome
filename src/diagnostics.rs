@@ -37,7 +37,10 @@ pub fn benchmark(target: &str, seconds: f64, max_height: u32) -> Result<Diagnost
     let decoder = Decoder::video(&info, 0., 1., max_height)?;
     let deadline = Instant::now() + Duration::from_secs_f64(seconds);
     loop {
-        let _ = decoder.take_frame();
+        // Hand each frame back as the player does once the next one is uploaded.
+        if let Some(frame) = decoder.take_frame() {
+            decoder.recycle(frame);
+        }
         if let Some(error) = decoder.error.lock().unwrap().take() {
             anyhow::bail!(error);
         }

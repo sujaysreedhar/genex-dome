@@ -96,7 +96,8 @@ pub(crate) fn resolve(target: &str, control: &LoadControl) -> Result<ResolvedMed
     ])
     .args(runtime_args(&runtimes))
     .args(["-f", "bv*+ba/b/bv*", "--", target]);
-    let out = control.output(&mut cmd).context("YouTube needs an up-to-date yt-dlp in tools or PATH; run scripts/install-media.ps1 -YouTubeOnly")?;
+    // yt-dlp starts helper processes, so a cancel or timeout must stop the whole tree.
+    let out = control.output_tree(&mut cmd)?;
     anyhow::ensure!(out.status.success(), "YouTube resolver: {}\nUpdate yt-dlp and its JavaScript runtime with scripts/install-media.ps1 -YouTubeOnly if extraction fails.", String::from_utf8_lossy(&out.stderr).trim());
     parse_streams(
         &serde_json::from_slice(&out.stdout).context("YouTube resolver returned invalid JSON")?,

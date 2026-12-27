@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -17,6 +17,29 @@ pub(crate) struct LoadControl {
     cancelled: Arc<AtomicBool>,
     deadline: Instant,
     child: Arc<Mutex<Option<Child>>>,
+    /// The active child starts helpers of its own, so stopping it must stop its whole tree.
+    tree: Arc<AtomicBool>,
+}
+/// Stop a subprocess. `tree` also stops its descendants: yt-dlp's single-file build runs
+/// the real resolver (and a JavaScript runtime) as children that outlive the parent on Windows.
+fn kill_child(child: &mut Child, tree: bool) {
+    #[cfg(windows)]
+    if tree {
+        use std::os::windows::process::CommandExt;
+        let system = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let _ = Command::new(system.join("System32").join("taskkill.exe"))
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x08000000)
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = tree;
+    let _ = child.kill();
 }
 impl LoadControl {
     fn new(timeout: Duration) -> Self {
@@ -24,6 +47,7 @@ impl LoadControl {
             cancelled: Arc::new(AtomicBool::new(false)),
             deadline: Instant::now() + timeout,
             child: Arc::new(Mutex::new(None)),
+            tree: Arc::new(AtomicBool::new(false)),
         }
     }
     fn check(&self) -> Result<()> {
@@ -38,13 +62,31 @@ impl LoadControl {
         Ok(())
     }
     pub(crate) fn output(&self, cmd: &mut Command) -> Result<Output> {
+        self.run(cmd, false)
+    }
+    /// As `output`, for tools that start helper processes of their own.
+    pub(crate) fn output_tree(&self, cmd: &mut Command) -> Result<Output> {
+        self.run(cmd, true)
+    }
+    fn run(&self, cmd: &mut Command, tree: bool) -> Result<Output> {
         let mut active = self.child.lock().unwrap();
         self.check()?;
+        self.tree.store(tree, Ordering::Release);
+        // Only a failed start means the tool is absent; timeouts and cancels keep their own text.
         let mut child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "Could not start {}. Run scripts/install-media.ps1, or put the media tools beside the application or in PATH.",
+                    Path::new(cmd.get_program())
+                        .file_stem()
+                        .unwrap_or(cmd.get_program())
+                        .to_string_lossy()
+                )
+            })?;
         let mut stdout = child.stdout.take().context("No subprocess stdout")?;
         let mut stderr = child.stderr.take().context("No subprocess stderr")?;
         *active = Some(child);
@@ -76,13 +118,17 @@ impl LoadControl {
             }
         };
         let mut active = self.child.lock().unwrap();
-        let child = active.as_mut().context("Media process disappeared")?;
-        if status.is_err() {
-            let _ = child.kill();
+        if let Some(child) = active.as_mut() {
+            if status.is_err() {
+                kill_child(child, tree);
+            }
+            let _ = child.wait();
         }
-        let _ = child.wait();
         *active = None;
         drop(active);
+        // On cancel or timeout the readers are left to finish on their own: a surviving
+        // helper could hold the pipes open and would otherwise delay the error indefinitely.
+        let status = status?;
         let stdout = out
             .join()
             .map_err(|_| anyhow::anyhow!("Media output reader failed"))?;
@@ -90,7 +136,7 @@ impl LoadControl {
             .join()
             .map_err(|_| anyhow::anyhow!("Media error reader failed"))?;
         Ok(Output {
-            status: status?,
+            status,
             stdout: stdout?,
             stderr: stderr?,
         })
@@ -126,10 +172,16 @@ impl Drop for LoadJob {
         self.control.cancelled.store(true, Ordering::Release);
         // Kill synchronously as well: application exit must not outrun the worker's poll.
         if let Some(child) = self.control.child.lock().unwrap().as_mut() {
-            let _ = child.kill();
+            kill_child(child, self.control.tree.load(Ordering::Acquire));
             let _ = child.wait();
         }
     }
+}
+
+/// Largest texture side the renderer accepts; stills beyond it are scaled down on load.
+static MAX_TEXTURE_SIZE: AtomicU32 = AtomicU32::new(16384);
+pub fn set_max_texture_size(size: u32) {
+    MAX_TEXTURE_SIZE.store(size.clamp(1024, 16384), Ordering::Relaxed);
 }
 
 pub(crate) fn tool_path(tool: &str) -> Option<PathBuf> {
@@ -138,14 +190,21 @@ pub(crate) fn tool_path(tool: &str) -> Option<PathBuf> {
     } else {
         tool.to_owned()
     };
-    let mut locations = vec![
-        PathBuf::from(".tools/media").join(&exe),
-        PathBuf::from("tools").join(&exe),
-    ];
+    // Tools are looked up beside the application, never in the working directory:
+    // a show folder must not be able to supply its own ffmpeg.exe.
+    let mut locations = Vec::new();
     if let Ok(p) = std::env::current_exe() {
         if let Some(parent) = p.parent() {
-            locations.insert(0, parent.join(&exe));
+            locations.push(parent.join(&exe));
             locations.push(parent.join("tools").join(&exe));
+            // A development build runs from target/<profile>; its tools are in the checkout.
+            locations.extend(
+                parent
+                    .ancestors()
+                    .skip(1)
+                    .take(3)
+                    .map(|folder| folder.join(".tools").join("media").join(&exe)),
+            );
         }
     }
     if let Some(path) = std::env::var_os("PATH") {
@@ -263,14 +322,12 @@ fn probe_controlled(target: &str, control: &LoadControl) -> Result<MediaInfo> {
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,width,height,avg_frame_rate:format=duration",
+        "stream=codec_type,width,height,avg_frame_rate:stream_side_data=rotation:format=duration",
         "-of",
         "json",
     ]);
     resolved.video.configure(&mut cmd);
-    let out = control.output(&mut cmd).context(
-        "FFprobe missing. Run scripts/install-media.ps1 or put FFmpeg and FFprobe in PATH.",
-    )?;
+    let out = control.output(&mut cmd)?;
     anyhow::ensure!(
         out.status.success(),
         "Cannot open media: {}",
@@ -282,8 +339,22 @@ fn probe_controlled(target: &str, control: &LoadControl) -> Result<MediaInfo> {
         .iter()
         .find(|s| s["codec_type"] == "video")
         .context("Media has no video track")?;
-    let width = video["width"].as_u64().context("No video width")? as u32;
-    let height = video["height"].as_u64().context("No video height")? as u32;
+    let mut width = video["width"].as_u64().context("No video width")? as u32;
+    let mut height = video["height"].as_u64().context("No video height")? as u32;
+    // FFmpeg applies display rotation while decoding, so a quarter turn swaps the frame size.
+    let rotation = video["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|side| {
+            side["rotation"]
+                .as_f64()
+                .or_else(|| side["rotation"].as_str()?.parse().ok())
+        })
+        .unwrap_or(0.);
+    if rotation.is_finite() && (rotation.round() as i64).rem_euclid(180) == 90 {
+        std::mem::swap(&mut width, &mut height);
+    }
     anyhow::ensure!(
         width > 0 && height > 0 && width <= 16384 && height <= 16384,
         "Unsupported video dimensions"
@@ -320,11 +391,27 @@ fn load_controlled(
     control: &LoadControl,
 ) -> Result<(MediaInfo, RgbaImage)> {
     control.check()?;
-    if is_image(Path::new(target)) {
-        let image = image::ImageReader::open(target)?
+    let network = crate::bundle::is_network(Path::new(target));
+    // A network still is fetched through FFmpeg; its extension sits before any query string.
+    let still = is_image(Path::new(target.split(['?', '#']).next().unwrap_or(target)));
+    if still && !network {
+        let mut image = image::ImageReader::open(target)?
             .with_guessed_format()?
             .decode()?
             .to_rgba8();
+        control.check()?;
+        let limit = MAX_TEXTURE_SIZE.load(Ordering::Relaxed);
+        let longest = image.width().max(image.height());
+        if longest > limit {
+            // The GPU would reject the upload and keep showing the previous source.
+            let scale = limit as f64 / longest as f64;
+            image = image::imageops::resize(
+                &image,
+                ((image.width() as f64 * scale) as u32).max(1),
+                ((image.height() as f64 * scale) as u32).max(1),
+                image::imageops::FilterType::Triangle,
+            );
+        }
         let info = MediaInfo {
             source: target.into(),
             target: target.into(),
@@ -340,7 +427,14 @@ fn load_controlled(
         control.check()?;
         return Ok((info, image));
     }
-    let info = probe_controlled(target, control)?;
+    let mut info = probe_controlled(target, control)?;
+    if still {
+        info.is_video = false;
+        info.has_audio = false;
+        info.audio_source = None;
+        info.duration = 0.;
+        info.frame_rate = 0.;
+    }
     let (w, h) = decode_size(&info, max_height);
     let mut cmd = command("ffmpeg");
     cmd.args(["-v", "error", "-ss", &seek.to_string()]);
@@ -351,7 +445,7 @@ fn load_controlled(
         "-frames:v",
         "1",
         "-vf",
-        &format!("scale={w}:{h}"),
+        &scale_filter(&info, w, h),
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -371,6 +465,14 @@ pub fn decode_size(info: &MediaInfo, max_height: u32) -> (u32, u32) {
     let h = info.height.min(max_height.max(64));
     let w = ((info.width as f64 * h as f64 / info.height as f64).round() as u32).max(1);
     (w, h)
+}
+/// Bilinear is enough when shrinking for playback and costs about half of the default bicubic.
+fn scale_filter(info: &MediaInfo, w: u32, h: u32) -> String {
+    if w < info.width || h < info.height {
+        format!("scale={w}:{h}:flags=bilinear")
+    } else {
+        format!("scale={w}:{h}")
+    }
 }
 pub fn parse_frame_rate(value: &str) -> f64 {
     let rate = value
@@ -411,6 +513,9 @@ impl DecoderStats {
     }
 }
 
+/// Called from the decode thread whenever there is something new for the UI to pick up.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
 pub struct Decoder {
     child: Arc<Mutex<Child>>,
     cancel: Arc<AtomicBool>,
@@ -421,9 +526,20 @@ pub struct Decoder {
     clock: Arc<Mutex<Option<(f64, Instant)>>>,
     counters: Arc<FrameCounters>,
     first_frame: Arc<Mutex<Option<Instant>>>,
+    /// Frame buffers handed back by the consumer, so steady playback allocates nothing.
+    pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    waker: Arc<Mutex<Option<Waker>>>,
     size: [u32; 2],
     frame_rate: f64,
+    speed: f32,
 }
+/// Buffers kept for reuse: one being filled, one in the mailbox, one on screen.
+const POOL_LIMIT: usize = 3;
+/// A decoder that cannot keep up still shows a frame at least this often.
+const MAX_FRAME_GAP: Duration = Duration::from_millis(100);
+/// Clock corrections beyond this are jumps (seeks); smaller ones are audio-callback jitter.
+const CLOCK_JUMP_SECONDS: f64 = 0.05;
+
 impl Decoder {
     pub fn video(info: &MediaInfo, start: f64, speed: f32, max_height: u32) -> Result<Self> {
         let (w, h) = decode_size(info, max_height);
@@ -440,7 +556,7 @@ impl Decoder {
             "0:v:0",
             "-an",
             "-vf",
-            &format!("fps={fps},scale={w}:{h}"),
+            &format!("fps={fps},{}", scale_filter(info, w, h)),
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -523,80 +639,146 @@ impl Decoder {
             .stdin(Stdio::null())
             .spawn()
             .context("Could not start FFmpeg decoder")?;
-        let mut stdout = BufReader::new(child.stdout.take().context("No decoder output")?);
-        let mut stderr = child.stderr.take().unwrap();
+        let mut stdout = child.stdout.take().context("No decoder output")?;
+        let mut stderr = child.stderr.take().context("No decoder log")?;
         let child = Arc::new(Mutex::new(child));
         let cancel = Arc::new(AtomicBool::new(false));
         let latest = Arc::new(Mutex::new(None));
         let ended = Arc::new(AtomicBool::new(false));
         let position = Arc::new(AtomicU64::new(start.to_bits()));
         let error = Arc::new(Mutex::new(None));
-        let err = error.clone();
-        let cancelled = cancel.clone();
+        let clock = Arc::new(Mutex::new(None));
+        let counters = Arc::new(FrameCounters::default());
+        let first_frame = Arc::new(Mutex::new(None));
+        let pool = Arc::new(Mutex::new(Vec::new()));
+        let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        // FFmpeg also logs recoverable stream warnings here; whether they matter is decided
+        // by its exit status once the stream ends.
         let error_reader = std::thread::spawn(move || {
             let mut log = String::new();
             let _ = stderr.read_to_string(&mut log);
-            if !cancelled.load(Ordering::Relaxed) && !log.trim().is_empty() {
-                *err.lock().unwrap() = Some(log);
-            }
+            log
         });
-        let (cancel2, latest2, ended2, position2) = (
+        let shared = (
+            child.clone(),
             cancel.clone(),
             latest.clone(),
             ended.clone(),
             position.clone(),
+            error.clone(),
+            clock.clone(),
+            counters.clone(),
+            first_frame.clone(),
+            pool.clone(),
+            waker.clone(),
         );
-        let clock = Arc::new(Mutex::new(None));
-        let clock2 = clock.clone();
-        let counters = Arc::new(FrameCounters::default());
-        let counters2 = counters.clone();
-        let first_frame = Arc::new(Mutex::new(None));
-        let first_frame2 = first_frame.clone();
         std::thread::spawn(move || {
-            let mut frame = vec![0u8; w as usize * h as usize * 4];
+            let (
+                child,
+                cancel,
+                latest,
+                ended,
+                position,
+                error,
+                clock,
+                counters,
+                first_frame,
+                pool,
+                waker,
+            ) = shared;
+            let wake = || {
+                // Clone out of the lock: the callback may itself take locks.
+                let waker = waker.lock().unwrap().clone();
+                if let Some(waker) = waker {
+                    waker();
+                }
+            };
+            let bytes = w as usize * h as usize * 4;
+            let mut frame = vec![0u8; bytes];
             let mut frame_index = 0u64;
-            while !cancel2.load(Ordering::Relaxed) {
+            let mut last_presented = Instant::now();
+            while !cancel.load(Ordering::Relaxed) {
                 if stdout.read_exact(&mut frame).is_err() {
                     break;
                 }
-                first_frame2
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(Instant::now);
-                counters2.decoded.fetch_add(1, Ordering::Relaxed);
+                first_frame.lock().unwrap().get_or_insert_with(Instant::now);
+                counters.decoded.fetch_add(1, Ordering::Relaxed);
                 let pts = start + frame_index as f64 / frame_rate;
                 frame_index += 1;
                 let current_time = || {
-                    let mut clock = clock2.lock().unwrap();
+                    let mut clock = clock.lock().unwrap();
                     let (position, epoch) = *clock.get_or_insert_with(|| (start, Instant::now()));
                     position + epoch.elapsed().as_secs_f64() * speed as f64
                 };
-                while !live && pts > current_time() && !cancel2.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(2));
+                // Sleep until the frame is due, in slices short enough to notice a cancel or
+                // a master-clock correction.
+                while !live && !cancel.load(Ordering::Relaxed) {
+                    let ahead = (pts - current_time()) / speed as f64;
+                    if ahead <= 0. {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs_f64(ahead.clamp(0.0005, 0.010)));
                 }
-                if cancel2.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                // Catch up to the audio master without displaying a burst of late frames.
-                if !live && current_time() - pts > 1. / frame_rate {
-                    counters2.late.fetch_add(1, Ordering::Relaxed);
-                    position2.store(pts.to_bits(), Ordering::Relaxed);
+                // Catch up to the master clock without displaying a burst of late frames, but
+                // never starve the output: a decoder slower than real time is late on every
+                // frame and would otherwise freeze the picture for good.
+                if !live
+                    && current_time() - pts > 1. / frame_rate
+                    && last_presented.elapsed() < MAX_FRAME_GAP
+                {
+                    counters.late.fetch_add(1, Ordering::Relaxed);
+                    position.store(pts.to_bits(), Ordering::Relaxed);
                     continue;
                 }
-                let mut slot = latest2.lock().unwrap();
-                if slot.is_some() {
-                    counters2.overwritten.fetch_add(1, Ordering::Relaxed);
+                // Hand the frame over and continue into a recycled buffer; `read_exact`
+                // overwrites every byte, so a reused buffer needs no clearing.
+                let next = pool
+                    .lock()
+                    .unwrap()
+                    .pop()
+                    .filter(|buffer: &Vec<u8>| buffer.len() == bytes)
+                    .unwrap_or_else(|| vec![0; bytes]);
+                let image = RgbaImage::from_raw(w, h, std::mem::replace(&mut frame, next));
+                let replaced = std::mem::replace(&mut *latest.lock().unwrap(), image);
+                if let Some(unseen) = replaced {
+                    counters.overwritten.fetch_add(1, Ordering::Relaxed);
+                    let mut pool = pool.lock().unwrap();
+                    if pool.len() < POOL_LIMIT {
+                        pool.push(unseen.into_raw());
+                    }
                 }
-                // Move the frame into the mailbox. The producer owns a fresh read buffer.
-                *slot = RgbaImage::from_raw(
-                    w,
-                    h,
-                    std::mem::replace(&mut frame, vec![0; w as usize * h as usize * 4]),
-                );
-                position2.store(pts.to_bits(), Ordering::Relaxed);
+                position.store(pts.to_bits(), Ordering::Relaxed);
+                last_presented = Instant::now();
+                wake();
             }
-            let _ = error_reader.join();
-            ended2.store(true, Ordering::Relaxed);
+            let log = error_reader.join().unwrap_or_default();
+            if !cancel.load(Ordering::Relaxed) {
+                // The stream closed by itself. Wait briefly for the exit status.
+                let deadline = Instant::now() + Duration::from_secs(1);
+                let status = loop {
+                    match child.lock().unwrap().try_wait() {
+                        Ok(Some(status)) => break Some(status),
+                        Ok(None) if Instant::now() < deadline => {}
+                        _ => break None,
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                let failed = status.is_some_and(|status| !status.success());
+                let silent_failure = frame_index == 0 && !log.trim().is_empty();
+                if (failed || silent_failure) && !cancel.load(Ordering::Relaxed) {
+                    let detail = log_tail(&log);
+                    *error.lock().unwrap() = Some(if detail.is_empty() {
+                        "The FFmpeg decoder stopped unexpectedly.".into()
+                    } else {
+                        detail
+                    });
+                }
+            }
+            ended.store(true, Ordering::Relaxed);
+            wake();
         });
         Ok(Self {
             child,
@@ -608,8 +790,11 @@ impl Decoder {
             clock,
             counters,
             first_frame,
+            pool,
+            waker,
             size,
             frame_rate,
+            speed,
         })
     }
     pub fn position(&self) -> f64 {
@@ -621,6 +806,19 @@ impl Decoder {
             self.counters.presented.fetch_add(1, Ordering::Relaxed);
         }
         frame
+    }
+    /// Return a displayed frame's buffer for reuse by the decode thread.
+    pub fn recycle(&self, frame: RgbaImage) {
+        if frame.dimensions() == (self.size[0], self.size[1]) {
+            let mut pool = self.pool.lock().unwrap();
+            if pool.len() < POOL_LIMIT {
+                pool.push(frame.into_raw());
+            }
+        }
+    }
+    /// Ask to be told when a frame is ready or the stream ends, instead of polling.
+    pub fn set_waker(&self, waker: Waker) {
+        *self.waker.lock().unwrap() = Some(waker);
     }
     pub fn stats(&self) -> DecoderStats {
         DecoderStats {
@@ -638,11 +836,45 @@ impl Decoder {
             dropped_unpresented: self.counters.overwritten.load(Ordering::Relaxed),
         }
     }
+    /// Follow the audio clock. Its position advances in device-buffer steps, so small
+    /// differences are eased in rather than copied, which would jitter the frame cadence.
     pub fn sync_to_audio(&self, position: f64) {
-        if position.is_finite() {
-            *self.clock.lock().unwrap() = Some((position, Instant::now()));
+        if !position.is_finite() {
+            return;
         }
+        let mut clock = self.clock.lock().unwrap();
+        let now = Instant::now();
+        *clock = Some(match *clock {
+            Some((base, epoch)) => {
+                let current = base + epoch.elapsed().as_secs_f64() * self.speed as f64;
+                let error = position - current;
+                if error.abs() > CLOCK_JUMP_SECONDS {
+                    (position, now)
+                } else {
+                    (current + error * 0.1, now)
+                }
+            }
+            None => (position, now),
+        });
     }
+}
+/// The last few lines of a subprocess log: enough to act on, short enough to display.
+fn log_tail(log: &str) -> String {
+    let lines: Vec<_> = log
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut tail = lines[lines.len().saturating_sub(3)..].join("\n");
+    if tail.len() > 400 {
+        let cut = (0..=400)
+            .rev()
+            .find(|i| tail.is_char_boundary(*i))
+            .unwrap_or(0);
+        tail.truncate(cut);
+        tail.push('…');
+    }
+    tail
 }
 impl Drop for Decoder {
     fn drop(&mut self) {

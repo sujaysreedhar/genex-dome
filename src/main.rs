@@ -52,8 +52,9 @@ enum Commands {
         geometry: Option<PathBuf>,
         #[arg(long)]
         output: PathBuf,
-        #[arg(long,default_value_t=16./9.)]
-        aspect: f32,
+        /// Overrides the geometry's aspect ratio (16:9 unless the geometry says otherwise).
+        #[arg(long)]
+        aspect: Option<f32>,
         #[arg(long)]
         write_geometry: Option<PathBuf>,
     },
@@ -190,12 +191,11 @@ fn run() -> Result<()> {
                 } else {
                     Optics::default()
                 };
-                optics.aspect = aspect;
+                if let Some(aspect) = aspect {
+                    optics.aspect = aspect;
+                }
                 let mesh = optics.generate()?;
-                anyhow::ensure!(
-                    mesh.nodes.iter().any(|n| n.intensity >= 0.),
-                    "No rays hit the dome; adjust optical geometry"
-                );
+                genex_dom_player::calibration::MeshHistory::validate_candidate(&mesh)?;
                 mesh.save(&output)?;
                 if let Some(p) = write_geometry {
                     std::fs::write(p, serde_json::to_string_pretty(&optics)?)?;
@@ -258,24 +258,41 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
-    let mut session = if let Some(p) = cli.session {
-        Session::load(&p)?
+    let session_path = cli.session.clone();
+    let mut session = if let Some(p) = &cli.session {
+        Session::load(p)?
     } else {
         Session::default()
     };
     let input = parse_projection(&cli.projection)?;
     for path in cli.files {
+        // Later file dialogs may change the working directory; pin local paths now.
+        let path = if genex_dom_player::bundle::is_network(&path) {
+            path
+        } else {
+            std::path::absolute(&path).unwrap_or(path)
+        };
         session.playlist.push(PlaylistItem::new(path, input));
     }
-    let mesh_path = cli.mesh.or_else(|| {
-        ["default.data", "warpmap.data"]
+    if let Some(path) = &cli.mesh {
+        session.mesh = Some(WarpMesh::load(path)?);
+        session.view.output = Output::Mirror;
+    } else if session_path.is_none() {
+        // A stray mesh in the working directory must not replace a session's own calibration,
+        // and a damaged one must not prevent startup.
+        let found = ["default.data", "warpmap.data"]
             .into_iter()
             .map(PathBuf::from)
-            .find(|p| p.exists())
-    });
-    if let Some(path) = mesh_path {
-        session.mesh = Some(WarpMesh::load(&path)?);
-        session.view.output = Output::Mirror;
+            .find(|p| p.exists());
+        if let Some(path) = found {
+            match WarpMesh::load(&path) {
+                Ok(mesh) => {
+                    session.mesh = Some(mesh);
+                    session.view.output = Output::Mirror;
+                }
+                Err(error) => eprintln!("Ignoring {}: {error:#}", path.display()),
+            }
+        }
     }
     anyhow::ensure!(
         !cli.screenshot_on_show_end
@@ -287,6 +304,7 @@ fn run() -> Result<()> {
     );
     let launch = Launch {
         session,
+        session_path,
         autoplay: cli.autoplay,
         projector: cli.projector || cli.projector_windowed,
         projector_windowed: cli.projector_windowed,
@@ -300,7 +318,7 @@ fn run() -> Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1440., 900.])
             .with_min_inner_size([1050., 650.])
-            .with_title("GenexDomPlayer · Projection Studio"),
+            .with_title("GenexDome · Projection Studio"),
         renderer: eframe::Renderer::Glow,
         vsync: true,
         ..Default::default()

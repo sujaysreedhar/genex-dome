@@ -84,7 +84,7 @@ impl Renderer {
                 "perspective_fov",
                 "brightness",
                 "gamma_value",
-                "angles",
+                "rotation",
                 "offset",
                 "source_aspect",
                 "output_aspect",
@@ -93,6 +93,10 @@ impl Renderer {
             .into_iter()
             .map(|name| (name, gl.get_uniform_location(program, name)))
             .collect();
+            // Stills larger than this are scaled on load instead of being rejected by the GPU.
+            crate::media::set_max_texture_size(
+                gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32
+            );
             let texture = gl.create_texture().map_err(anyhow::Error::msg)?;
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             gl.tex_parameter_i32(
@@ -487,11 +491,14 @@ impl Renderer {
             f("perspective_fov", view.perspective_fov.to_radians());
             f("brightness", view.brightness);
             f("gamma_value", view.gamma);
-            gl.uniform_3_f32(
-                self.uniforms.get("angles").and_then(Option::as_ref),
-                view.yaw.to_radians(),
-                view.pitch.to_radians(),
-                view.roll.to_radians(),
+            // The view rotation is constant across the frame: send it as a matrix built by
+            // the same function the CPU renderer uses, instead of six trig calls per pixel.
+            let columns = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+                .map(|axis| crate::projection::rotate(axis, view.yaw, view.pitch, view.roll));
+            gl.uniform_matrix_3_f32_slice(
+                self.uniforms.get("rotation").and_then(Option::as_ref),
+                false,
+                columns.as_flattened(),
             );
             gl.uniform_2_f32(
                 self.uniforms.get("offset").and_then(Option::as_ref),

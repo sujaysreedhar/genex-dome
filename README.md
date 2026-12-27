@@ -15,7 +15,7 @@ The application currently uses the executable name `GenexDomPlayer` and the Carg
 
 | Feature | What you can do |
 | --- | --- |
-| Media playback | Play images and FFmpeg-supported movies with playlists, scrubbing, looping, automatic advance, playback speed, and audio volume controls. |
+| Media playback | Play images and FFmpeg-supported movies with playlists, scrubbing, single-frame stepping, looping, automatic advance, playback speed, volume and mute. A countdown shows how long the current cue has left and which cue follows. |
 | Projection conversion | Use equirectangular, fisheye, cylindrical, perspective, cubemap, and prewarped sources. |
 | 360° navigation | Adjust yaw, pitch, roll, and perspective field of view interactively. |
 | Dome output | Choose direct fisheye or spherical mirror / mesh output, with field of view, image flips, and off-centre fisheye controls. |
@@ -25,8 +25,8 @@ The application currently uses the executable name `GenexDomPlayer` and the Carg
 | Stereo media | Use mono, side-by-side, and top/bottom input and output layouts. |
 | Presentation tools | Display warped multiline text, use custom fisheye backdrops, or warp a captured desktop region. |
 | Network media | Open playable network URLs and resolve YouTube URLs through external `yt-dlp`. |
-| Projector window | Keep the operator console and projector output in separate windows, with placement and fullscreen controls. |
-| Saved sessions | Save playlists, projection settings, optical geometry, and meshes in JSON sessions. |
+| Projector window | Keep the operator console and projector output in separate windows, with placement and fullscreen controls. Blackout can cut or fade over a chosen time. |
+| Saved sessions | Save playlists, projection settings, optical geometry, and meshes in JSON sessions. The header's session menu opens, saves and lists recent sessions. |
 | Show cues | Name cues, store source-view presets, set durations, fade through black with audio, and preload the next opening frame. |
 | Portable shows | Export a folder with local media, backdrop, calibration and cues; open it elsewhere and relink missing media. |
 | Playback diagnostics | Inspect decode/delivery FPS, late and replaced frames, texture upload time and video/audio clock offset; save JSON reports. |
@@ -77,7 +77,7 @@ cargo run --release --locked
 
 The installer downloads the media tools into `.tools/media`. The environment script configures the current shell to use available project-local tools. `.tools/` is excluded from Git and is **not included in a fresh clone**; install Rust separately unless you already have a local toolchain there.
 
-You can also place the media executables beside `GenexDomPlayer.exe` or make them available through your system `PATH`.
+You can also place the media executables beside `GenexDomPlayer.exe`, in a `tools` folder next to it, or make them available through your system `PATH`. The current working directory is not searched, so a media folder cannot substitute its own executables.
 
 For a YouTube resolver update without reinstalling FFmpeg, run:
 
@@ -100,9 +100,9 @@ These open a polar calibration grid and a sample dome message. [assets/optics.js
 
 Open **Show** in the inspector after adding media to the library. For each selected cue, give it a name and adjust its view in **Projection**, then choose **Store current view** in Show. Presets store source projection, yaw, pitch, roll, source/view field of view and input stereo; the session retains output calibration, brightness, gamma and projector settings. **Use current view as show default** sets the source view used by cues without presets.
 
-Enable **Custom duration** to hold an image for a chosen number of seconds, or stop a movie at that media time. Otherwise images use **s / slide** and movies run to their end. Image timing pauses with playback; movie durations follow media time, including speed changes. **Fade through black on entry** splits its time equally between outgoing and incoming fades. Output remains black while a source loads, and audio volume follows the fade. Fades add outgoing time; the incoming fade counts toward the new cue's duration. A cue that ends during its incoming fade advances after the fade completes.
+Enable **Custom duration** to hold an image for a chosen number of seconds, or stop a movie at that media time. Otherwise images use the transport's **Still** time and movies run to their end. Image timing pauses with playback; movie durations follow media time, including speed changes. **Fade through black on entry** splits its time equally between outgoing and incoming fades. Output remains black while a source loads, and audio volume follows the fade. Fades add outgoing time; the incoming fade counts toward the new cue's duration. A cue that ends during its incoming fade advances after the fade completes.
 
-Enable **Auto advance** to run the cue list. With **Loop** enabled the whole show repeats; with Loop off it stops on the final cue. Without Auto advance, Loop repeats only the current cue. The next cue's probe result and opening frame preload in the background. This avoids repeating a completed preview load; video/audio decoders still start when the cue activates, so this is not guaranteed gapless playback. Failed or cancelled loads stop that activation with black output and an error.
+Enable **Auto advance** to run the cue list. With **Loop** enabled the whole show repeats; with Loop off it stops on the final cue. Without Auto advance, Loop repeats only the current cue, restarting it in place without a reload. The next cue's probe result and opening frame preload in the background. This avoids repeating a completed preview load; video/audio decoders still start when the cue activates, so this is not guaranteed gapless playback. Failed or cancelled loads stop that activation with black output and an error.
 
 Try the included three-cue show, which demonstrates presets, durations, fades and automatic stopping:
 
@@ -121,10 +121,10 @@ Copy the entire folder to another computer, then choose **Open bundle** or open 
 1. Configure your operating system to use an extended desktop for the operator display and projector.
 2. Load media and choose its input projection in **Projection**. A typical fulldome fisheye is a square 180° image; a typical equirectangular panorama has a 2:1 aspect ratio.
 3. Choose **Direct fisheye** for a fisheye lens, or **Spherical mirror / mesh** for a mirror installation.
-4. In **Calibration**, load your site's `.data` mesh. To create one, enter measured dome, mirror, and projector geometry, select **Generate warp preview**, and then **Apply warp**.
+4. In **Calibration**, load your site's `.data` mesh. To create one, enter measured dome, mirror, and projector geometry, select **Generate preview**, and then **Apply warp**.
 5. Display the polar grid, adjust geometry and mesh nodes against the physical dome, and save the calibrated `.data` file.
-6. In **Output**, choose the projector under **Output display**, use **Identify display** to check it, then open output and enable fullscreen. Automatic display selection is available on Windows. Manual placement remains available; its coordinates use egui logical pixels.
-7. Use **Save session** to keep the playlist and calibration for the next show.
+6. In **Output**, choose the projector under **Projector display**, use **Identify** to check it, then open output and enable fullscreen. Automatic display selection is available on Windows. Manual placement remains available; its coordinates use egui logical pixels.
+7. Use **Save** in the header's session menu (Ctrl+S) to keep the playlist and calibration for the next show.
 
 The example geometry is a starting point and must be adjusted for your installation. The optical model assumes a spherical dome, spherical mirror, and pinhole projector. Physical alignment, colour calibration, and playback performance need to be checked on your hardware.
 
@@ -133,22 +133,28 @@ The example geometry is a starting point and must be adjusted for your installat
 | Key or gesture | Action |
 | --- | --- |
 | Space | Play / pause |
+| Page Down / Page Up | Next / previous cue |
+| Comma / period | Seek a movie backward / forward 10 seconds |
+| B | Toggle blackout (Ctrl+B also works while typing in a field) |
+| M | Mute / unmute |
 | Arrow keys or drag | Navigate the view |
-| Shift + drag | Rotate the fisheye view |
-| Mouse wheel | Adjust perspective field of view |
+| Shift + drag | Roll the view |
+| Mouse wheel | Adjust field of view in the perspective output |
 | Home | Reset orientation |
-| Comma / period | Seek backward / forward 10 seconds |
-| B | Toggle blackout |
+| Ctrl+O / Ctrl+S / Ctrl+Shift+S | Open session / save / save as |
+| F1 or ? | Show the shortcut list |
 | F11 | Toggle console fullscreen |
-| Escape | Leave fullscreen |
+| Escape | Leave fullscreen (in the window that has focus) |
+
+Keys act once per press: holding Space or B does not repeat. The step buttons beside Play move a paused movie one frame at a time, and clicking the time at the right of the timeline switches between total and remaining time.
 
 ## Media and projection formats
 
 Media loads have a **Cancel load** action and a 30-second deadline across URL resolution, probing, and preview extraction. Cancelling or closing the application terminates the loading subprocess. Local image decoding checks cancellation before and after decoding. Stop rewinds a video and refreshes its opening frame while remaining paused.
 
-Calibration generation first shows a coverage preview. **Apply warp** commits it, while **Undo/Redo** retains up to 20 mesh changes, including node drags. Unusable generated meshes keep the previous calibration. The **Modified** indicator tracks changes since the last save.
+Calibration generation first shows a coverage preview. **Apply warp** commits it, while **Undo/Redo** retains up to 20 mesh changes, including node drags. Unusable generated meshes keep the previous calibration. The **UNSAVED** badge tracks changes since the mesh was last loaded or saved. Dragged nodes stay inside the projector raster.
 
-Session and mesh saves use atomic replacement and keep the previous file alongside the original as **`.bak`**. Recover by copying that backup to the original extension and opening it. The header always exposes Blackout and output status. If a selected Windows display disconnects, output closes rather than moving to another display. Use `--panel calibration` or `--panel output` to open an inspector panel at startup.
+Session and mesh saves use atomic replacement and keep the previous file alongside the original as **`.bak`**. Recover by copying that backup to the original extension and opening it. The header always exposes Blackout and output status, and the preview is labelled whenever the output is black, loading or fading. Blackout is never stored in a session, so a show cannot reopen dark; its fade time (**Output → Blackout**) is. If a selected Windows display disconnects, output closes rather than moving to another display. Use `--panel calibration` or `--panel output` to open an inspector panel at startup.
 
 **Images:** PNG, JPEG, TGA, BMP, TIFF, WebP, and GIF. GIF loading uses the first frame.
 
@@ -210,7 +216,7 @@ cargo run --release --locked -- benchmark --input movie.mp4 --seconds 10 --max-h
 
 `export --session` uses the session's view settings. Without a session, use `--projection`, `--mode`, `--yaw`, and `--pitch` to configure the export. `--mesh` selects mesh output. Movie exports use the first frame.
 
-At startup, `default.data` or `warpmap.data` in the working directory is loaded automatically when no explicit `--mesh` is supplied. Saved local media paths are absolute; those files must remain accessible when you move a session to another computer.
+At startup, `default.data` or `warpmap.data` in the working directory is loaded automatically when neither `--mesh` nor `--session` is supplied; a session's own mesh is never replaced this way. `mesh --aspect` is optional and overrides the aspect stored in the geometry file only when given. Saved local media paths are absolute; those files must remain accessible when you move a session to another computer.
 
 For all available command-line options:
 
@@ -226,7 +232,7 @@ cargo run --release --locked -- export --help
 | `src/` | Desktop UI, media playback, projection math, rendering, optics, calibration, and persistence. |
 | `assets/` | GLSL shaders, example geometry, warp meshes, sessions, and the bundled font. |
 | `scripts/` | Windows environment, launcher, media installation, and packaging helpers. |
-| `tests/` | Core, reliability, and optional media integration tests. |
+| `tests/` | Core, reliability, regression, and optional media integration tests. |
 | `docs/` | Validation records and known testing limits. |
 
 Run the standard checks:

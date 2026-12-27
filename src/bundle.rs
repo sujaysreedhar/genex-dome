@@ -101,17 +101,32 @@ pub struct RelinkReport {
 pub fn relink_folder(session: &mut Session, root: &Path) -> Result<RelinkReport> {
     let root = root.canonicalize()?;
     anyhow::ensure!(root.is_dir(), "Relink location is not a folder");
-    let mut names = HashMap::<std::ffi::OsString, Vec<PathBuf>>::new();
-    let mut pending = vec![root];
+    // Windows file names match without regard to case.
+    let key = |name: &std::ffi::OsStr| {
+        if cfg!(windows) {
+            name.to_string_lossy().to_lowercase()
+        } else {
+            name.to_string_lossy().into_owned()
+        }
+    };
+    let mut names = HashMap::<String, Vec<PathBuf>>::new();
+    let mut pending = vec![root.clone()];
     while let Some(folder) = pending.pop() {
-        for entry in std::fs::read_dir(&folder)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if folder == root => return Err(error.into()),
+            // One protected subfolder (System Volume Information, …) must not stop the search.
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             if kind.is_dir() {
                 pending.push(entry.path());
             } else if kind.is_file() {
                 names
-                    .entry(entry.file_name())
+                    .entry(key(&entry.file_name()))
                     .or_default()
                     .push(entry.path());
             }
@@ -127,7 +142,7 @@ pub fn relink_folder(session: &mut Session, root: &Path) -> Result<RelinkReport>
         if is_network(path) || path.is_file() {
             continue;
         }
-        let candidates = path.file_name().and_then(|name| names.get(name));
+        let candidates = path.file_name().and_then(|name| names.get(&key(name)));
         if let Some(files) = candidates.filter(|files| files.len() == 1) {
             *path = files[0].clone();
             report.linked += 1;

@@ -7,14 +7,9 @@ uniform sampler2D background_texture;
 uniform int background_enabled;
 uniform int projection,output_mode,stereo_input,eye,blackout,flip_x,flip_y,mesh_projection;
 uniform float fisheye_fov,source_fov,perspective_fov,source_aspect,output_aspect,brightness,gamma_value;
-uniform vec3 angles;
+uniform mat3 rotation;
 uniform vec2 offset;
 const float PI=3.141592653589793;
-vec3 rotate_view(vec3 d){
-    float s=sin(angles.z),c=cos(angles.z);d=vec3(c*d.x-s*d.y,s*d.x+c*d.y,d.z);
-    s=sin(angles.y);c=cos(angles.y);d=vec3(d.x,c*d.y+s*d.z,-s*d.y+c*d.z);
-    s=sin(angles.x);c=cos(angles.x);return vec3(c*d.x+s*d.z,d.y,-s*d.x+c*d.z);
-}
 vec2 project_source(vec3 d){
     if(projection==4)return vec2(0.5+atan(d.x,d.z)/(2.0*PI),acos(clamp(d.y,-1.0,1.0))/PI);
     if(projection==3)return vec2(0.5+atan(d.x,d.z)/(2.0*PI),0.5-d.y/max(length(d.xz),0.000001)/(2.0*tan(source_fov*0.25)));
@@ -46,7 +41,7 @@ void main(){
             float theta=r*fisheye_fov*0.5;d=vec3(q*sin(theta)/max(r,0.000001),cos(theta));
         }
         vec3 o=vec3(offset,0.0);float b=dot(o,d);float dist=-b+sqrt(max(0.0,b*b+1.0-dot(o,o)));d=normalize(o+d*dist);
-        d=rotate_view(d);
+        d=rotation*d;
         float rr=acos(clamp(d.z,-1.0,1.0))/(PI*0.5);
         if(rr<=1.0)backdrop=vec2(0.5)+0.5*rr*vec2(d.x,-d.y)/max(length(d.xy),0.000001);
         p=project_source(d);

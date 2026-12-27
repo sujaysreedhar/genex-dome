@@ -60,6 +60,10 @@ impl WarpMesh {
             self.aspect.is_finite() && self.aspect > 0.,
             "Invalid mesh aspect ratio"
         );
+        ensure!(
+            self.projection != Projection::Prewarped,
+            "Mesh header must be a projection code from 1 to 5"
+        );
         for (i, n) in self.nodes.iter().enumerate() {
             ensure!(
                 [n.x, n.y, n.u, n.v, n.intensity]
@@ -75,7 +79,9 @@ impl WarpMesh {
         Ok(())
     }
     pub fn parse(text: &str) -> Result<Self> {
+        // Editors such as Notepad prepend a byte-order mark.
         let tokens: Vec<_> = text
+            .trim_start_matches('\u{feff}')
             .lines()
             .map(|l| l.split('#').next().unwrap_or(""))
             .flat_map(str::split_whitespace)
