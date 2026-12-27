@@ -276,11 +276,7 @@ pub fn render_cpu(
                 Stereo::SideBySide => uv[0] = (uv[0] + eye as f32) / 2.,
                 Stereo::TopBottom => uv[1] = (uv[1] + eye as f32) / 2.,
             }
-            bilinear(
-                source,
-                uv,
-                view.input == Projection::Equirectangular || view.input == Projection::Cylindrical,
-            )
+            bilinear(source, uv, view.input.wraps_horizontally())
         } else {
             bilinear(background.as_ref()?, backdrop_uv?, false)
         };

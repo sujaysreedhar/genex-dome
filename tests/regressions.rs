@@ -19,7 +19,7 @@ fn mesh_header_must_name_a_real_projection_and_may_follow_a_byte_order_mark() {
     // Code 6 is the app's own "prewarped" marker, never a mesh type.
     let (_, body) = text.split_once('\n').unwrap();
     let error = WarpMesh::parse(&format!("6\n{body}")).unwrap_err();
-    assert!(error.to_string().contains("1 to 5"), "{error}");
+    assert!(error.to_string().contains("header 6"), "{error}");
 }
 
 #[test]

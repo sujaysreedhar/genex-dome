@@ -37,6 +37,10 @@ pub struct Launch {
     pub screenshot_on_show_end: bool,
     pub gpu_check: Option<PathBuf>,
     pub panel: Option<String>,
+    /// Startup detail worth stating once, such as an automatically loaded calibration.
+    pub notice: Option<String>,
+    /// Non-fatal startup problem, shown as a dismissible banner.
+    pub warning: Option<String>,
 }
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Tab {
@@ -122,6 +126,8 @@ pub struct DomeApp {
     status_seen: String,
     status_changed: Instant,
     error: Option<String>,
+    /// Startup notice held back until the first media load reports, which rewrites `status`.
+    startup_notice: Option<String>,
     tab: Tab,
     projector: bool,
     projector_fullscreen: bool,
@@ -214,6 +220,7 @@ impl DomeApp {
             status_seen: String::new(),
             status_changed: Instant::now(),
             error: startup_error,
+            startup_notice: None,
             projector: launch.projector,
             projector_fullscreen: !launch.projector_windowed,
             displays: crate::displays::list(),
@@ -249,6 +256,17 @@ impl DomeApp {
             app.playback.startup_autoplay = launch.autoplay;
         } else if app.session.built_in_source.is_some() {
             app.status = "Built-in presentation source".into();
+        }
+        // Both are set after the source branches above: selecting a cue clears `error` and
+        // writes its own status line. While media is still loading, the notice waits for the
+        // load result, which would otherwise replace it within a few frames.
+        if app.playback.selected.is_some() {
+            app.startup_notice = launch.notice;
+        } else if let Some(message) = launch.notice {
+            app.status = message;
+        }
+        if launch.warning.is_some() {
+            app.error = launch.warning;
         }
         if launch.fullscreen {
             cc.egui_ctx
@@ -893,6 +911,9 @@ impl DomeApp {
                     self.status = "Media could not be loaded".into();
                     self.error = Some(format!("{error:#}"));
                 }
+            }
+            if let Some(notice) = self.startup_notice.take() {
+                self.status = format!("{} · {notice}", self.status);
             }
         }
         let mut finished = self.playback.ended;
